@@ -9,6 +9,8 @@ from tkinter import messagebox, ttk, filedialog
 import webbrowser
 import sys
 import os
+import threading
+import random
 from pystray import MenuItem as item, Icon
 from PIL import Image, ImageTk
 
@@ -76,7 +78,13 @@ def restore_from_tray(icon, item):
 def create_tray_icon():
     global tray_icon
     image = Image.open(icon_path)
-    menu = (item('Restore', restore_from_tray), item('Exit', lambda: root.destroy()))
+    menu = (
+        item('Pause', lambda icon, i: root.after(0, pause_typing)),
+        item('Resume', lambda icon, i: root.after(0, resume_typing)),
+        item('Stop', lambda icon, i: root.after(0, stop_typing)),
+        item('Restore', restore_from_tray),
+        item('Exit', lambda: root.destroy()),
+    )
     tray_icon = Icon("TypeSim", image, "TypeSim - Running", menu)
     tray_icon.run_detached()
 
@@ -96,28 +104,166 @@ def start_typing():
                                  f"Ready to type {len(statements)} statements?\nSwitch to target window now.")
     if not confirm:
         return
+    
+    # Prevent multiple concurrent runs
+    global typing_thread
+    if typing_thread is not None and typing_thread.is_alive():
+        messagebox.showwarning("Already running", "Typing is already in progress.")
+        return
         
     minimize_to_tray()
     time.sleep(2)
-    
-    def type_and_send(statement):
-        pyautogui.typewrite(statement, interval=0.05)
-        pyautogui.press('enter')
-        time.sleep(1)
 
+    # Prepare control flags and start worker thread
+    stop_event.clear()
+    pause_event.clear()
+    update_button_states(is_running=True, is_paused=False)
+
+    def worker(statements_to_type):
+        try:
+            base_wpm = speed_scale.get()
+            humanize_enabled = bool(humanize_var.get())
+            typos_enabled = bool(typos_var.get())
+
+            for statement in statements_to_type:
+                if stop_event.is_set():
+                    break
+                human_type_text(statement, base_wpm, humanize_enabled, typos_enabled)
+                if stop_event.is_set():
+                    break
+                pyautogui.press('enter')
+                interline_delay = max(0.2, random.uniform(0.4, 1.2) if humanize_enabled else 0.6)
+                waited = 0.0
+                while waited < interline_delay:
+                    if stop_event.is_set():
+                        break
+                    while pause_event.is_set() and not stop_event.is_set():
+                        time.sleep(0.05)
+                    time.sleep(0.05)
+                    waited += 0.05
+            root.after(0, lambda: on_typing_finished(len(statements_to_type)))
+        except Exception as e:
+            root.after(0, lambda: on_typing_error(e))
+
+    global typing_thread
+    typing_thread = threading.Thread(target=worker, args=(statements,), daemon=True)
+    typing_thread.start()
+
+# Initialize tray and typing control variables
+tray_icon = None
+typing_thread = None
+pause_event = threading.Event()
+stop_event = threading.Event()
+
+def update_button_states(is_running: bool, is_paused: bool):
     try:
-        for statement in statements:
-            type_and_send(statement)
-    except Exception as e:
-        messagebox.showerror("Error", f"An error occurred during typing:\n{str(e)}")
-    finally:
+        if is_running:
+            start_button.state(["disabled"])  # disable
+            pause_button.state(["!disabled"])
+            stop_button.state(["!disabled"])
+            if is_paused:
+                resume_button.state(["!disabled"])  # enable resume
+                pause_button.state(["disabled"])     # disable pause
+            else:
+                resume_button.state(["disabled"])    # disable resume
+                pause_button.state(["!disabled"])    # enable pause
+        else:
+            start_button.state(["!disabled"])  # enable
+            pause_button.state(["disabled"])   # disable
+            resume_button.state(["disabled"])  # disable
+            stop_button.state(["disabled"])    # disable
+    except Exception:
+        pass
+
+def pause_typing():
+    pause_event.set()
+    update_button_states(is_running=True, is_paused=True)
+
+def resume_typing():
+    pause_event.clear()
+    update_button_states(is_running=True, is_paused=False)
+
+def stop_typing():
+    stop_event.set()
+    pause_event.clear()
+
+def on_typing_finished(num_statements: int):
+    global typing_thread
+    try:
         if tray_icon:
             tray_icon.stop()
-        root.deiconify()
-        messagebox.showinfo("Done", f"✅ Successfully typed {len(statements)} statements.")
+    except Exception:
+        pass
+    root.deiconify()
+    update_button_states(is_running=False, is_paused=False)
+    typing_thread = None
+    messagebox.showinfo("Done", f"✅ Successfully typed {num_statements} statements.")
 
-# Initialize tray_icon variable
-tray_icon = None
+def on_typing_error(err: Exception):
+    global typing_thread
+    try:
+        if tray_icon:
+            tray_icon.stop()
+    except Exception:
+        pass
+    root.deiconify()
+    update_button_states(is_running=False, is_paused=False)
+    typing_thread = None
+    messagebox.showerror("Error", f"An error occurred during typing:\n{str(err)}")
+
+def human_type_text(text: str, wpm: int, humanize_enabled: bool, typos_enabled: bool):
+    # Convert WPM to base character delay (average 5 chars per word)
+    chars_per_minute = max(5, wpm * 5)
+    base_delay = 60.0 / float(chars_per_minute)
+
+    # Precompute a few parameters for human-like behavior
+    last_burst_count = 0
+    burst_target = random.randint(12, 32) if humanize_enabled else 0
+
+    for idx, ch in enumerate(text):
+        if stop_event.is_set():
+            break
+        while pause_event.is_set() and not stop_event.is_set():
+            time.sleep(0.05)
+
+        # Optional typo: occasionally type a wrong char and backspace
+        if humanize_enabled and typos_enabled and ch.isalpha() and random.random() < 0.02:
+            wrong_char = random.choice([ch.swapcase(), ch.lower(), ch.upper()])
+            pyautogui.typewrite(wrong_char)
+            time.sleep(random.uniform(base_delay * 0.5, base_delay * 1.1))
+            pyautogui.press('backspace')
+
+        pyautogui.typewrite(ch)
+
+        # Compute delay with jitter
+        if humanize_enabled:
+            # Gaussian jitter around base_delay
+            jitter = random.normalvariate(mu=0.0, sigma=base_delay * 0.35)
+            delay = max(0.0, base_delay + jitter)
+
+            # Slightly longer after spaces and punctuation
+            if ch in [' ', '\t']:
+                delay += random.uniform(base_delay * 0.25, base_delay * 0.75)
+            if ch in [',', '.', ';', ':', '!', '?', ')']:
+                delay += random.uniform(base_delay * 0.4, base_delay * 1.2)
+
+            # Occasional micro thinking pause in bursts
+            last_burst_count += 1
+            if last_burst_count >= burst_target:
+                delay += random.uniform(0.25, 0.9)
+                last_burst_count = 0
+                burst_target = random.randint(12, 32)
+        else:
+            delay = base_delay
+
+        waited = 0.0
+        while waited < delay:
+            if stop_event.is_set():
+                break
+            while pause_event.is_set() and not stop_event.is_set():
+                time.sleep(0.05)
+            time.sleep(0.02)
+            waited += 0.02
 
 root = tk.Tk()
 if getattr(sys, 'frozen', False):
@@ -192,12 +338,39 @@ Make sure to visit my GitHub page and drop a star.
 """
 text_area.insert(tk.END, sample_text)
 
-button_frame = ttk.Frame(main_frame)
-button_frame.pack(fill=tk.X, pady=15)
+controls_frame = ttk.LabelFrame(main_frame, text="Controls", padding=10)
+controls_frame.pack(fill=tk.X, pady=10)
 
-start_button = ttk.Button(button_frame, text="START TYPING", 
-                         command=start_typing, style='TButton')
-start_button.pack(ipadx=20, ipady=8)
+# Speed control
+speed_row = ttk.Frame(controls_frame)
+speed_row.pack(fill=tk.X, pady=(0, 8))
+ttk.Label(speed_row, text="Speed (WPM)").pack(side=tk.LEFT)
+speed_scale = ttk.Scale(speed_row, from_=20, to=220, orient=tk.HORIZONTAL)
+speed_scale.set(120)
+speed_scale.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=10)
+
+# Human-like toggles
+human_row = ttk.Frame(controls_frame)
+human_row.pack(fill=tk.X, pady=(0, 8))
+humanize_var = tk.IntVar(value=1)
+typos_var = tk.IntVar(value=0)
+humanize_check = ttk.Checkbutton(human_row, text="Humanize", variable=humanize_var)
+typos_check = ttk.Checkbutton(human_row, text="Occasional typos", variable=typos_var)
+humanize_check.pack(side=tk.LEFT)
+typos_check.pack(side=tk.LEFT, padx=(10, 0))
+
+button_frame = ttk.Frame(controls_frame)
+button_frame.pack(fill=tk.X)
+
+start_button = ttk.Button(button_frame, text="Start", command=start_typing, style='TButton')
+pause_button = ttk.Button(button_frame, text="Pause", command=pause_typing, style='TButton')
+resume_button = ttk.Button(button_frame, text="Resume", command=resume_typing, style='TButton')
+stop_button = ttk.Button(button_frame, text="Stop", command=stop_typing, style='TButton')
+
+start_button.pack(side=tk.LEFT, ipadx=12, ipady=6)
+pause_button.pack(side=tk.LEFT, padx=6, ipadx=12, ipady=6)
+resume_button.pack(side=tk.LEFT, padx=6, ipadx=12, ipady=6)
+stop_button.pack(side=tk.LEFT, padx=6, ipadx=12, ipady=6)
 
 footer_frame = ttk.Frame(main_frame)
 footer_frame.pack(fill=tk.X, pady=(10, 0))
@@ -227,4 +400,5 @@ github_link.bind("<Button-1>", lambda e: open_github())
 ttk.Label(footer_frame, text="v2.1", style='Credits.TLabel').pack(side=tk.RIGHT)
 
 toggle_theme()
+update_button_states(is_running=False, is_paused=False)
 root.mainloop()
